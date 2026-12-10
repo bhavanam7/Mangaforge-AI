@@ -4,9 +4,10 @@ from typing import Dict, Any, Union
 import torch
 import laya
 import math
+from pathlib import Path
 
-# Path configuration
-MODEL_DIR = "/home/cis/Desktop/Swayam/Projects/Manga/Mangaforge-AI/ai_pipeline/ai_models/laya_model"
+BASE_DIR = Path(__file__).resolve().parent.parent
+MODEL_DIR = BASE_DIR / "ai_models" / "laya_model"
 
 
 class PipelineStage(str, Enum):
@@ -22,13 +23,19 @@ class PipelineStage(str, Enum):
 class LayaAgentEvaluator:
     """Agent class to load model once and evaluate prompt efficiency across pipeline stages."""
     
-    def __init__(self, model_dir: str = MODEL_DIR):
-        if not os.path.isdir(model_dir):
+    def __init__(self, model_dir: str = None):
+        if model_dir is None:
+            model_dir = MODEL_DIR
+
+        model_dir = Path(model_dir).resolve()
+
+        if not model_dir.is_dir():
             raise FileNotFoundError(f"Model path not found: {model_dir}")
-            
+
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
+
         print(f"Loading Laya Agent on {self.device}...")
-        self.agent = laya.load(model_dir, device=self.device)
+        self.agent = laya.load(str(model_dir), device=self.device)
 
 
 

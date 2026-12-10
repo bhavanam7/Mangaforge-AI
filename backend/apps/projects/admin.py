@@ -13,8 +13,8 @@ class ProjectAdmin(admin.ModelAdmin):
 
 @admin.register(StorySession)
 class StorySessionAdmin(admin.ModelAdmin):
-    list_display = ("project", "owner", "status", "created_at", "updated_at")
-    list_filter = ("status",)
+    list_display = ("project", "scene_number", "stage", "status", "created_at", "updated_at")
+    list_filter = ("status", "stage")
     search_fields = ("project__title", "owner__email")
     readonly_fields = ("id", "created_at", "updated_at")
 

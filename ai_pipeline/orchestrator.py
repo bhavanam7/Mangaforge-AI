@@ -133,6 +133,7 @@ def handle_turn(
     action: str = "chat",
     scope: Optional[str] = None,
     target_id: Optional[str] = None,
+    previous_scenes_context: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str, str, Dict[str, Any]]:
     """Run one orchestrated turn and return the new (reply, stage, enriched, state)."""
     user_content = (user_content or "").strip()
@@ -164,6 +165,7 @@ def handle_turn(
             action=(action or "chat"),
             scope=scope,
             target_id=target_id,
+            previous_scenes_context=previous_scenes_context,
         )
     except Exception:  # never let the pipeline 500 the Django endpoint
         traceback.print_exc()
@@ -198,6 +200,7 @@ def _dispatch(
     action: str,
     scope: Optional[str],
     target_id: Optional[str],
+    previous_scenes_context: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str, str, Dict[str, Any]]:
     _log(f"dispatch | stage={stage} action={action} scope={scope} target={target_id}")
 
@@ -210,17 +213,17 @@ def _dispatch(
         )
 
     if stage == PROMPT_EVAL:
-        return _phase_zero(user_content, state, enriched_content)
+        return _phase_zero(user_content, state, enriched_content, previous_scenes_context)
 
     if stage == ENRICHED_CONTENT:
         if state.get("awaiting_clarifications"):
-            return _phase_one_answers(user_content, state, enriched_content)
+            return _phase_one_answers(user_content, state, enriched_content, previous_scenes_context)
         if scope_router.wants_finalize(action, user_content):
             # Finalising always re-extracts — even when a master JSON already
             # exists — so the structured state describes the draft the user
             # just finalised rather than the previous revision of it.
             return _phase_three(enriched_content, state, stage, reason="finalize")
-        return _phase_two(user_content, state, enriched_content)
+        return _phase_two(user_content, state, enriched_content, previous_scenes_context)
 
     if stage == JSON_GENERATION:
         if not state.get("master_json"):
@@ -235,8 +238,8 @@ def _dispatch(
     if state.get("master_json"):
         return _phase_four(user_content, state, enriched_content, action, scope, target_id, JSON_GENERATION)
     if enriched_content.strip():
-        return _phase_two(user_content, state, enriched_content)
-    return _phase_zero(user_content, state, enriched_content)
+        return _phase_two(user_content, state, enriched_content, previous_scenes_context)
+    return _phase_zero(user_content, state, enriched_content, previous_scenes_context)
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +248,10 @@ def _dispatch(
 
 @log_call()
 def _phase_zero(
-    user_content: str, state: Dict[str, Any], enriched_content: str
+    user_content: str,
+    state: Dict[str, Any],
+    enriched_content: str,
+    previous_scenes_context: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str, str, Dict[str, Any]]:
     sufficient, reason = _validate_prompt(user_content)
     if not sufficient:
@@ -259,7 +265,7 @@ def _phase_zero(
         return reply, PROMPT_EVAL, enriched_content, state
 
     # Phase 1 — exactly two clarification questions.
-    questions = _generate_clarification_questions(user_content)
+    questions = _generate_clarification_questions(user_content, previous_scenes_context)
     if questions is None:
         return MODEL_ERROR, PROMPT_EVAL, enriched_content, state
 
@@ -315,10 +321,21 @@ def _heuristic_prompt_sufficient(text: str) -> bool:
     return True
 
 
-def _generate_clarification_questions(initial_prompt: str) -> Optional[str]:
+def _generate_clarification_questions(
+    initial_prompt: str,
+    previous_scenes_context: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[str]:
+    memory = _previous_scene_memory(previous_scenes_context)
+    if memory:
+        user_prompt = (
+            f"[PREVIOUS SCENES MEMORY]\n{memory}\n\n"
+            f"[NEW SCENE PROMPT]\n{initial_prompt}"
+        )
+    else:
+        user_prompt = initial_prompt
     try:
         reply = complete(
-            build_messages(system=PROMPT_CLARIFICATION_2Q, user=initial_prompt),
+            build_messages(system=PROMPT_CLARIFICATION_2Q, user=user_prompt),
             temperature=0.4,
         )
         reply = (reply or "").strip()
@@ -334,12 +351,17 @@ def _generate_clarification_questions(initial_prompt: str) -> Optional[str]:
 
 @log_call()
 def _phase_one_answers(
-    user_content: str, state: Dict[str, Any], enriched_content: str
+    user_content: str,
+    state: Dict[str, Any],
+    enriched_content: str,
+    previous_scenes_context: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str, str, Dict[str, Any]]:
     initial_prompt = state.get("initial_prompt") or enriched_content or ""
     questions = state.get("clarification_questions") or ""
 
-    merged = _synthesize_narrative(initial_prompt, questions, user_content)
+    merged = _synthesize_narrative(
+        initial_prompt, questions, user_content, previous_scenes_context
+    )
     if not merged:
         # Spec fallback: answers are concatenated with the initial prompt context.
         merged = _join_text(initial_prompt, user_content)
@@ -353,12 +375,20 @@ def _phase_one_answers(
     return merged, ENRICHED_CONTENT, merged, state
 
 
-def _synthesize_narrative(initial_prompt: str, questions: str, answers: str) -> Optional[str]:
+def _synthesize_narrative(
+    initial_prompt: str,
+    questions: str,
+    answers: str,
+    previous_scenes_context: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[str]:
+    memory = _previous_scene_memory(previous_scenes_context)
     payload = (
         f"INITIAL STORY PROMPT:\n{initial_prompt}\n\n"
         f"CLARIFICATION QUESTIONS ASKED:\n{questions or '(none)'}\n\n"
         f"USER'S ANSWERS / ADDITIONAL DETAILS:\n{answers}"
     )
+    if memory:
+        payload = f"[PREVIOUS SCENES MEMORY]\n{memory}\n\n{payload}"
     try:
         reply = complete(
             build_messages(system=SYNTHESIS_SYSTEM_PROMPT, user=payload), temperature=0.3
@@ -375,7 +405,10 @@ def _synthesize_narrative(initial_prompt: str, questions: str, answers: str) -> 
 
 @log_call()
 def _phase_two(
-    user_content: str, state: Dict[str, Any], enriched_content: str
+    user_content: str,
+    state: Dict[str, Any],
+    enriched_content: str,
+    previous_scenes_context: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str, str, Dict[str, Any]]:
     state["active_scope"] = "story"
 
@@ -386,7 +419,7 @@ def _phase_two(
             state_sync.set_narrative(state, refined, "phase2_revision")
             return refined, ENRICHED_CONTENT, refined, state
 
-    reply = _story_chat(user_content, enriched_content)
+    reply = _story_chat(user_content, enriched_content, previous_scenes_context)
     if reply is None:
         return MODEL_ERROR, ENRICHED_CONTENT, enriched_content, state
 
@@ -400,12 +433,21 @@ def _phase_two(
     return reply, ENRICHED_CONTENT, enriched_content, state
 
 
-def _story_chat(user_content: str, enriched_content: str) -> Optional[str]:
+def _story_chat(
+    user_content: str,
+    enriched_content: str,
+    previous_scenes_context: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[str]:
     context = (enriched_content or "").strip()
+    memory = _previous_scene_memory(previous_scenes_context)
+
+    parts = []
+    if memory:
+        parts.append(f"[PREVIOUS SCENES MEMORY]\n{memory}")
     if context:
-        payload = f"[WORKING STORY SO FAR]\n{context}\n\n[LATEST USER MESSAGE]\n{user_content}"
-    else:
-        payload = user_content
+        parts.append(f"[WORKING STORY SO FAR]\n{context}")
+    parts.append(f"[LATEST USER MESSAGE]\n{user_content}")
+    payload = "\n\n".join(parts)
     try:
         reply = complete(
             build_messages(system=PROMPT_STORY_GENERATION_CHAT, user=payload),
@@ -1075,6 +1117,25 @@ def _append_narrative(current: str, addition: str) -> str:
     if addition in current:
         return current
     return f"{current}\n\n{addition}"
+
+
+def _previous_scene_memory(previous_scenes_context: Optional[List[Dict[str, Any]]]) -> str:
+    """Format the DB-loaded last-two-scenes summaries as prompt context."""
+    if not previous_scenes_context:
+        return ""
+
+    blocks: List[str] = []
+    for scene in previous_scenes_context:
+        if not isinstance(scene, dict):
+            continue
+        number = scene.get("scene_number", "?")
+        summary = str(scene.get("summary") or "No summary available.").strip()
+        block = f"Scene {number} summary: {summary}"
+        characters = scene.get("characters_present") or []
+        if characters:
+            block += f"\nCharacters present: {', '.join(str(name) for name in characters)}"
+        blocks.append(block)
+    return "\n\n".join(blocks)
 
 
 def _json(value: Any) -> str:

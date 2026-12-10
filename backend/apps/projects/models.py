@@ -64,28 +64,68 @@ class StorySession(models.Model):
     }
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    project = models.OneToOneField(Project, on_delete=models.CASCADE, related_name="story_session")
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="story_sessions")
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="story_sessions")
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.ACTIVE)
-    
+
+    # Sequential scene order per project (Scene 1, 2, 3 ... N)
+    scene_number = models.PositiveIntegerField(default=1)
+
     # State tracking & content persistence fields
     stage = models.CharField(max_length=40, choices=Stage.choices, default=Stage.PROMPT_EVAL)
     enriched_content = models.TextField(default="", blank=True)
+
+    # Dedicated JSON columns per state category (one scene row = one scene)
+    environment_state = models.JSONField(default=dict, blank=True)
+    background_state = models.JSONField(default=dict, blank=True)
+    character_state = models.JSONField(default=list, blank=True)  # List[CharacterSceneInfo]
+    scene_state = models.JSONField(default=dict, blank=True)  # SceneState (summary + dialogues)
+
+    # Pipeline bookkeeping only (narrative version, manual overrides, ...).
+    # The structured scene state lives in the four columns above.
     json_output = models.JSONField(default=dict, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ("-created_at",)
+        ordering = ("scene_number",)
+        unique_together = (("project", "scene_number"),)
 
     def transition_to(self, new_stage: str):
         if new_stage not in self.ALLOWED_TRANSITIONS.get(self.stage, []):
             raise ValueError(f"Invalid state transition from '{self.stage}' to '{new_stage}'")
         self.stage = new_stage
 
+    def assemble_master_json(self) -> dict:
+        """Assemble the separate columns into the full TurnExtractionOutput format."""
+        return {
+            "environment": self.environment_state or {},
+            "background": self.background_state or {},
+            "characters": self.character_state or [],
+            "scene": self.scene_state or {"summary": "", "dialogues": []},
+        }
+
+    def update_from_master_json(self, master_json: dict):
+        """Unpack a TurnExtractionOutput dictionary into the separate DB columns."""
+        if not isinstance(master_json, dict):
+            return
+        self.environment_state = master_json.get("environment", {}) or {}
+        self.background_state = master_json.get("background", {}) or {}
+        self.character_state = master_json.get("characters", []) or []
+        self.scene_state = master_json.get("scene", {}) or {}
+
+    def has_scene_data(self) -> bool:
+        """True once the dedicated state columns hold an extracted scene."""
+        return bool(
+            self.environment_state
+            or self.background_state
+            or self.character_state
+            or (isinstance(self.scene_state, dict) and self.scene_state)
+        )
+
     def __str__(self):
-        return f"Story session: {self.project.title} ({self.stage})"
+        return f"{self.project.title} - Scene #{self.scene_number} [{self.stage}]"
 
 
 class StoryMessage(models.Model):
